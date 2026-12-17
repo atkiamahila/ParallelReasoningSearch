@@ -66,7 +66,7 @@ def main():
 
     parser.add_argument("--budget_seconds", type=float, default=None,
                     help="Per-problem wall-clock cap; 0 explicitly disables it")
-    parser.add_argument("--stopping_rule", choices=["legacy", "dpts_confidence", "dpts_relaxed"], default="legacy",
+    parser.add_argument("--stopping_rule", choices=["legacy", "dpts_confidence", "dpts_relaxed", "candidate_count"], default="legacy",
                     help="dpts_confidence: compare selected-parent PRM with best completed-candidate PRM before expansion")
     parser.add_argument("--stop_min_candidates", type=int, default=20,
                     help="Minimum completed candidates before confidence stopping is eligible; not a candidate cap")
@@ -153,6 +153,18 @@ def main():
     parser.add_argument("--prm_dispatch_mode", choices=["grouped", "immediate"], default=None)
     parser.add_argument("--early_round_close_fraction", type=float, default=0.0,
         help="0: existing barrier; (0,1]: opt-in scored-fraction close with straggler carry-over")
+    parser.add_argument("--online_rule_engine", action="store_true",
+        help="Use the persistent executor, including for the matched full-wait baseline")
+    parser.add_argument("--rule1", action="store_true", help="Exact certificate for the comparator selected by --rule1_mode")
+    parser.add_argument("--rule1_mode", choices=["controller","prm"],default="controller",
+        help="prm: shared new-child PRM gate; controller disagreement is measured, not forbidden")
+    parser.add_argument("--refill_mode",choices=["round","incremental"],default="round",
+        help="incremental: admit a PRM prefix fitting free B-child slots using Rule 1 or Rule 2")
+    parser.add_argument("--resource_cap",type=int,default=0,
+        help="Outstanding children through PRM readiness; 0 derives max phase W*B, the minimum supported cap")
+    parser.add_argument("--rule2", action="store_true", help="Empirical risk heuristic for --rule1_mode; not an exact bound")
+    parser.add_argument("--rule2_delta", type=float, default=0.5,
+        help="PRM mode: estimated boundary-crossing count budget; 0 disables Rule 2")
     args = parser.parse_args()
     if args.prm_dispatch_mode is None:
         args.prm_dispatch_mode = "immediate" if args.prm_mode == "incremental" else "grouped"
@@ -168,7 +180,7 @@ def main():
         parser.error("--profile_max_rounds is only for confidence profiling")
     if args.budget_seconds is not None and (not math.isfinite(args.budget_seconds) or args.budget_seconds < 0):
         parser.error("--budget_seconds must be finite and nonnegative; 0 disables it")
-    if args.budget_seconds == 0 and args.stopping_rule not in ("dpts_confidence", "dpts_relaxed"):
+    if args.budget_seconds == 0 and args.stopping_rule not in ("dpts_confidence", "dpts_relaxed", "candidate_count"):
         parser.error("An uncapped run requires --stopping_rule dpts_confidence")
     if args.prm_dispatch_mode == "immediate" and (args.prm_mode != "incremental" or not args.pipelined):
         parser.error("--prm_dispatch_mode immediate requires --pipelined --prm_mode incremental")
@@ -187,6 +199,20 @@ def main():
     if args.profile_child_readiness and (not args.pipelined or not args.stream_children
             or args.prm_dispatch_mode != "immediate" or args.early_round_close_fraction or args.disable_metrics):
         parser.error("Readiness profiling requires metrics, native full wait, --pipelined --stream_children and immediate incremental PRM")
+    if not math.isfinite(args.rule2_delta) or args.rule2_delta < 0:
+        parser.error("--rule2_delta must be finite and nonnegative")
+    if args.resource_cap < 0:
+        parser.error("--resource_cap must be nonnegative")
+    if args.refill_mode == 'incremental' and args.rule1_mode != 'prm':
+        parser.error("Incremental refill requires --rule1_mode prm")
+    args.online_rule_engine = args.online_rule_engine or args.rule1 or args.rule2
+    if args.online_rule_engine and (not args.pipelined or not args.stream_children
+            or args.prm_mode != "incremental" or args.prm_dispatch_mode != "immediate"
+            or args.batch_problems != 1 or args.parent_pending_gate != "off"
+            or args.early_round_close_fraction or args.profile_child_readiness):
+        parser.error("Online rules require one problem, streamed immediate incremental PRM, gate off, and no fraction/profile hook")
+    if args.online_rule_engine and args.stopping_rule != "candidate_count":
+        parser.error("This online smoke test requires --stopping_rule candidate_count")
 
 
     # Load Config
@@ -215,6 +241,10 @@ def main():
             "early_round_close_fraction": args.early_round_close_fraction,
             "parent_pending_gate": args.parent_pending_gate == "on",
             "profile_child_readiness": args.profile_child_readiness,
+            "online_rule_engine": args.online_rule_engine,
+            "rule1": args.rule1, "rule2": args.rule2, "rule2_delta": args.rule2_delta,
+            "rule1_mode": args.rule1_mode,
+            "refill_mode": args.refill_mode,"resource_cap": args.resource_cap,
         },
 
         "dpts_config": {
@@ -282,6 +312,7 @@ def main():
             "early_stop_lambda_es": 0.8,
             "candidate_confidence_stop_enabled": args.stopping_rule in ("dpts_confidence", "dpts_relaxed"),
             "candidate_confidence_min_candidates": args.stop_min_candidates,
+            "candidate_count_target": args.stop_min_candidates if args.stopping_rule == "candidate_count" else 0,
             "candidate_confidence_margin": args.stop_score_margin if args.stopping_rule == "dpts_relaxed" else 0.0,
             "profile_max_rounds": args.profile_max_rounds,
             "discover_width": args.discover_width if args.discover_width is not None else args.batch_width,
@@ -494,7 +525,7 @@ def main():
 
     # --- NEW: TOKEN COUNTER ---
 
-    token_counter = SimpleTokenCounter(model_id, strict=args.profile_child_readiness)
+    token_counter = SimpleTokenCounter(model_id, strict=args.profile_child_readiness or args.online_rule_engine)
 
 
     # --- NEW: TRACE LOG FILE ---

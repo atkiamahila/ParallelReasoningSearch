@@ -54,6 +54,8 @@ HF_PRM_HTTP="${HF_PRM_HTTP:-0}"
 GEN_PORT="${GEN_PORT:-18000}"
 PRM_PORT="${PRM_PORT:-18001}"
 
+export HF_HUB_OFFLINE=1
+
 if [[ "${PRM_VLLM}" == "1" && "${HF_PRM_HTTP}" == "1" ]]; then
     echo "[ERROR] PRM_VLLM and HF_PRM_HTTP cannot both be 1"
     exit 1
@@ -80,6 +82,20 @@ MAX_PROBLEMS="${MAX_PROBLEMS:-50}"
 ROUND_CLOSE_FRACTION="${ROUND_CLOSE_FRACTION:-0}"
 RUN_EARLY_CLOSE_ABLATION="${RUN_EARLY_CLOSE_ABLATION:-0}"
 RUN_MOTIVATION_PROFILE="${RUN_MOTIVATION_PROFILE:-0}"
+RUN_ONLINE_RULE_SMOKE="${RUN_ONLINE_RULE_SMOKE:-0}"
+if [[ "$RUN_ONLINE_RULE_SMOKE" == 1 ]]; then
+    [[ "$RUN_MOTIVATION_PROFILE" == 0 && "$RUN_EARLY_CLOSE_ABLATION" == 0 && "$HF_PRM_HTTP" == 0 ]] || {
+        echo "Online rules cannot be mixed with profiling, fraction ablation, or HF PRM HTTP" >&2; exit 2;
+    }
+    PRM_VLLM=1
+    PRM_MODE=incremental
+    PRM_DISPATCH_MODE=immediate
+    BATCH_PROBLEMS=1
+    STREAM_CHILDREN=1
+    NODE_BOUNDARY=step
+    ROUND_CLOSE_FRACTION=0
+    RUN_KNEE=0
+fi
 if [[ "${RUN_MOTIVATION_PROFILE}" == "1" ]]; then
     [[ "${RUN_EARLY_CLOSE_ABLATION}" == 0 && "${HF_PRM_HTTP}" == 0 ]] || {
         echo "Motivation profiling uses a separate vLLM PRM and cannot be mixed with the early-close sweep" >&2
@@ -192,8 +208,8 @@ fi
 
 export HF_HOME="${CACHE_ROOT}/hf"
 export TRANSFORMERS_CACHE="${CACHE_ROOT}/hf"
-export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/hf/hub"
-export HF_HUB_CACHE="${CACHE_ROOT}/hf/hub"
+export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/hf"
+export HF_HUB_CACHE="${CACHE_ROOT}/hf"
 export HF_DATASETS_CACHE="${CACHE_ROOT}/hf/datasets"
 export TORCH_HOME="${CACHE_ROOT}/torch"
 export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
@@ -337,6 +353,9 @@ pipeline stats in batch_metrics, DCGM timeline capture, metric-name audit.
 - prm_dispatch_mode: ${PRM_DISPATCH_MODE}
 - max_problems: ${MAX_PROBLEMS}
 - early_round_close_fraction: ${ROUND_CLOSE_FRACTION} (0 = original barrier)
+- run_online_rule_smoke: ${RUN_ONLINE_RULE_SMOKE}
+- online_target_candidates: ${TARGET_CANDIDATES:-8}
+- online_rule2_deltas: ${RULE2_DELTAS:-0.1 0.5 1 2}
 - run_early_close_ablation: ${RUN_EARLY_CLOSE_ABLATION}
 - run_motivation_profile: ${RUN_MOTIVATION_PROFILE} (native full wait, pending-parent gate off, confidence stop)
 - stream_children: ${STREAM_CHILDREN}
@@ -405,8 +424,8 @@ apptainer exec --nv \
     --bind "${SHORT_TMP}:${SHORT_TMP}" \
     --env HF_HOME=/cache/hf \
     --env TRANSFORMERS_CACHE=/cache/hf \
-    --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub \
-    --env HF_HUB_CACHE=/cache/hf/hub \
+    --env HUGGINGFACE_HUB_CACHE=/cache/hf \
+    --env HF_HUB_CACHE=/cache/hf \
     --env TORCH_HOME=/cache/torch \
     --env TMPDIR="${SHORT_TMP}" \
     --env TMP="${SHORT_TMP}" \
@@ -437,7 +456,7 @@ apptainer exec --nv \
         --max-model-len 4096 \
         --max-num-seqs 512 \
 	--max-num-batched-tokens 16384 \
-        --disable-log-requests \
+        --no-enable-log-requests \
     > "${RUN_DIR}/vllm_gen.log" 2>&1 &
 
 GEN_PID=$!
@@ -456,8 +475,8 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
 	--env "PRM_NO_DETOKENIZE=${PRM_NO_DETOKENIZE:-0}" \
         --env HF_HOME=/cache/hf \
         --env TRANSFORMERS_CACHE=/cache/hf \
-        --env HUGGINGFACE_HUB_CACHE=/cache/hf/hub \
-        --env HF_HUB_CACHE=/cache/hf/hub \
+        --env HUGGINGFACE_HUB_CACHE=/cache/hf \
+        --env HF_HUB_CACHE=/cache/hf \
         --env TORCH_HOME=/cache/torch \
         --env TMPDIR="${SHORT_TMP}" \
         --env TMP="${SHORT_TMP}" \
@@ -489,7 +508,7 @@ if [[ "${PRM_VLLM}" == "1" ]]; then
             --max-num-seqs 256 \
 	    --enable-prefix-caching \
 	    --max-num-batched-tokens 16384 \
-            --disable-log-requests \
+            --no-enable-log-requests \
         > "${RUN_DIR}/vllm_prm.log" 2>&1 &
 
     PRM_PID=$!
@@ -631,6 +650,13 @@ if [[ "${RUN_MOTIVATION_PROFILE}" == "1" ]]; then
         "${PROFILE_EXTRA[@]}" \
         2>&1 | tee "${RUN_DIR}/controller.log"
     CTRL_EXIT=${PIPESTATUS[0]}
+elif [[ "$RUN_ONLINE_RULE_SMOKE" == 1 ]]; then
+    CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" \
+    GEN_URL="http://127.0.0.1:${GEN_PORT}" PRM_URL="http://127.0.0.1:${PRM_PORT}" \
+    GEN_MODEL="${GEN_MODEL}" DATASET="${DATASET}" MAX_PROBLEMS="${MAX_PROBLEMS}" \
+    BASE_SEED="${BASE_SEED}" ONLINE_RULE_OUT="${RUN_DIR}/online_rules" \
+        bash scripts/run_online_rule_smoke.sh 2>&1 | tee "${RUN_DIR}/controller.log"
+    CTRL_EXIT=${PIPESTATUS[0]}
 elif [[ "${RUN_EARLY_CLOSE_ABLATION}" == "1" ]]; then
     CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" \
     GEN_URL="http://127.0.0.1:${GEN_PORT}" PRM_URL="http://127.0.0.1:${PRM_PORT}" \
@@ -647,6 +673,8 @@ CUDA_VISIBLE_DEVICES="${CONTROLLER_CUDA}" python scripts/run_tierA_batched.py \
     --max_problems "${MAX_PROBLEMS}" \
     --batch_problems "${BATCH_PROBLEMS}" \
     --budget_seconds "${BUDGET_TIME}" \
+    --stopping_rule "${STOPPING_RULE:-legacy}" \
+    --stop_min_candidates "${TARGET_CANDIDATES:-8}" \
     --pipelined \
     "${STREAM_ARGS[@]}" \
     --pipeline_max_concurrency "${PIPE_CONCURRENCY}" \

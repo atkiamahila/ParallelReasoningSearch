@@ -466,6 +466,7 @@ class Node:
     prm_steps: List[str] = field(default_factory=list)
     prm_step_score: Optional[float] = None
     prm_agg: Optional[float] = None
+    rng_key: str = ""
 
 def _path_ids(nodes: Dict[str, Node], leaf_id: str) -> List[str]:
 
@@ -757,7 +758,7 @@ class ProblemState:
 
         self.nodes[root.node_id] = root
 
-        heapq.heappush(self.frontier, (float("-inf"), 0, self.push_seq, "root"))
+        heapq.heappush(self.frontier, (float("-inf"), 0, "root", "root"))
 
         self.push_seq += 1
 
@@ -788,7 +789,9 @@ class ProblemState:
 
         # Before first candidate, compute alpha adaptively from frontier
         if not self.candidate_found_yet:
-            alpha = self._adaptive_alpha_depth()
+            alpha = getattr(self, "_selection_alpha", None)
+            if alpha is None:
+                alpha = self._adaptive_alpha_depth()
         else:
             alpha = self.alpha_depth  # usually irrelevant if mode is until_first_candidate
 
@@ -841,6 +844,22 @@ class ProblemState:
         alpha_t = max(0.1, min(1.0, alpha_t))
         return alpha_t
 
+    def refresh_frontier_priorities(self):
+        """One alpha and stable tie keys for the entire eligible frontier."""
+        eligible_nodes = {}
+        for item in self.frontier:
+            node = self.nodes.get(item[3])
+            if (node is not None and not node.is_terminal_candidate
+                    and node.depth < self.tree_depth
+                    and node.times_expanded < self.max_expansions_per_node):
+                eligible_nodes[node.node_id] = node
+        # Alpha sees all eligible nodes, independently of insertion order.
+        self.frontier = [(0, 0, getattr(n, 'rng_key', '') or n.node_id, n.node_id)
+                         for n in eligible_nodes.values()]
+        self._selection_alpha = self._adaptive_alpha_depth()
+        self.frontier = [self.frontier_item_for_node(n) for n in eligible_nodes.values()]
+        heapq.heapify(self.frontier)
+
     def frontier_item_for_node(self, node: Node):
     
         base_score = node.effective_score if (node.effective_score is not None) else node.prm_score
@@ -852,7 +871,7 @@ class ProblemState:
         if (not self.candidate_found_yet) and (self.tie_breaker == "prefer_deeper_until_candidate"):
             secondary_key = -int(node.depth)
 
-        item = (priority_key, secondary_key, self.push_seq, node.node_id)
+        item = (priority_key, secondary_key, getattr(node, "rng_key", "") or node.node_id, node.node_id)
         self.push_seq += 1
         return item
 
@@ -954,6 +973,10 @@ class ProblemState:
         """Returns True if problem should stop."""
 
         if self.finished: return True
+        target = int(self.cfg["dpts_config"].get("candidate_count_target", 0))
+        if target and len(self.cand_ids) >= target:
+            self.stop_reason = "candidate_count"
+            return True
         _clock0 = self.t_first_step if self.t_first_step is not None else self.t_start
         if self.max_step_time_s > 0 and (time.time() - _clock0) > self.max_step_time_s:
             self.stop_reason = "budget_time"
@@ -1048,7 +1071,8 @@ class ProblemState:
         return self.diversify_branching if self.candidate_found_yet else self.discover_branching
 
 
-    def get_parents_to_expand(self) -> List[Node]:
+    def get_parents_to_expand(self, max_parents=None, update_adaptive=True) -> List[Node]:
+        self.refresh_frontier_priorities()
         parents_to_expand = []
         parent_ids_log = []
 
@@ -1057,6 +1081,10 @@ class ProblemState:
         #width = self.tree_width if not self.candidate_found_yet else self.post_candidate_branch_width
         #width= self.tree_width
         width = self.current_expand_width()
+        if max_parents is not None:
+            width = min(width, max(0, int(max_parents)))
+        if width == 0:
+            return []
 
         # pre-candidate: keep old behavior
         if not self.candidate_found_yet:
@@ -1144,6 +1172,50 @@ class ProblemState:
         self._last_popped_parent_depths = [p.depth for p in parents_to_expand]
         self._expanded_children_this_iter = 0
 
+        if update_adaptive:
+            self.update_selection_controls(parents_to_expand)
+
+        if not parents_to_expand:
+            return []
+
+        log_entry = {
+            "problem_id": self.id,
+            "event": "rollout_iter",
+            "iter": self.iter,
+            "parents": parent_ids_log,
+            "frontier_len_before": len(self.frontier) + len(parents_to_expand),
+            "total_generated_tokens_so_far": self.total_generated_tokens,
+            "candidate_found_yet": bool(self.candidate_found_yet),
+            "candidate_first_found_iter": self.candidate_first_found_iter,
+            "avg_depth_of_popped_parents": (sum(self._last_popped_parent_depths) / len(self._last_popped_parent_depths)) if self._last_popped_parent_depths else None,
+            "max_depth_of_popped_parents": max(self._last_popped_parent_depths) if self._last_popped_parent_depths else None,
+            "adaptive_locality_enabled": self.adaptive_locality_enabled,
+            "adaptive_locality_lambda_t": self.adaptive_locality_lambda_t,
+            "adaptive_locality_overlap_target": self.adaptive_locality_overlap_target,
+            "latest_selected_overlap": self.latest_selected_overlap,
+            "adaptive_depth_enabled": self.adaptive_depth_enabled,
+            "adaptive_depth_mu_t": self.adaptive_depth_mu_t,
+            "candidate_first_found_depth": self.candidate_first_found_depth,
+            "latest_selected_depth_term": self.latest_selected_depth_term,
+        }
+
+        self.log_f.write(json.dumps(log_entry) + "\n")
+        self.log_f.flush()
+
+        return parents_to_expand
+
+
+
+
+    def update_selection_controls(self, parents_to_expand):
+        """Update once for a complete logical W-parent selection, not each arrival."""
+        if parents_to_expand and self.candidate_found_yet:
+            if self.latest_candidate_id is not None and self.latest_candidate_id in self.nodes:
+                candidate = self.nodes[self.latest_candidate_id]
+                self.latest_selected_overlap = mean([self._shared_path_fraction(n, candidate)
+                                                     for n in parents_to_expand])
+            self.latest_selected_depth_term = mean([self._adaptive_depth_term(n)
+                                                   for n in parents_to_expand])
         # adaptive lambda update AFTER a post-candidate parent has been chosen
         if self.candidate_found_yet and self.adaptive_depth_enabled and parents_to_expand:
             selected_node = parents_to_expand[0]   # use first selected parent as controller signal
@@ -1199,37 +1271,6 @@ class ProblemState:
                             self.adaptive_locality_lambda_min,
                             self.adaptive_locality_lambda_t - self.adaptive_locality_eta_down
                         )
-    
-
-        if not parents_to_expand:
-            return []
-
-        log_entry = {
-            "problem_id": self.id,
-            "event": "rollout_iter",
-            "iter": self.iter,
-            "parents": parent_ids_log, 
-            "frontier_len_before": len(self.frontier) + len(parents_to_expand),
-            "total_generated_tokens_so_far": self.total_generated_tokens,
-            "candidate_found_yet": bool(self.candidate_found_yet),
-            "candidate_first_found_iter": self.candidate_first_found_iter,
-            "avg_depth_of_popped_parents": (sum(self._last_popped_parent_depths) / len(self._last_popped_parent_depths)) if self._last_popped_parent_depths else None,
-            "max_depth_of_popped_parents": max(self._last_popped_parent_depths) if self._last_popped_parent_depths else None,
-            "adaptive_locality_enabled": self.adaptive_locality_enabled,
-            "adaptive_locality_lambda_t": self.adaptive_locality_lambda_t,
-            "adaptive_locality_overlap_target": self.adaptive_locality_overlap_target,
-            "latest_selected_overlap": self.latest_selected_overlap,
-            "adaptive_depth_enabled": self.adaptive_depth_enabled,
-            "adaptive_depth_mu_t": self.adaptive_depth_mu_t,
-            "candidate_first_found_depth": self.candidate_first_found_depth,
-            "latest_selected_depth_term": self.latest_selected_depth_term,
-        }
-        
-        self.log_f.write(json.dumps(log_entry) + "\n")
-        self.log_f.flush()
-
-        return parents_to_expand
-
 
 
 
@@ -1379,6 +1420,12 @@ class ProblemState:
         compares raw goodness signals, not locality/depth-adjusted priorities.
         It is a heuristic stopping rule, not a proof about unselected nodes.
         """
+        target = int(self.cfg["dpts_config"].get("candidate_count_target", 0))
+        if target and len(self.cand_ids) >= target:
+            self.stop_reason = "candidate_count"
+            self.log_f.write(json.dumps(dict(event="candidate_count_stop", problem_id=self.id,
+                iter=self.iter, target=target, num_candidates=len(self.cand_ids))) + "\n")
+            return True
         # A workload safety limit, not a confidence claim. self.iter counts
         # completed full rounds, so this cannot discard a partly committed round.
         limit = getattr(self, "profile_max_rounds", 0)
@@ -1617,6 +1664,9 @@ class ProblemState:
         summary = {
 
             "problem_id": self.id,
+            "online_rule_engine": bool(self.cfg.get("pipeline", {}).get("online_rule_engine", False)),
+            "stage_timing_scope": ("partial_delivery; use online_source_complete for physical PRM timings"
+                if self.cfg.get("pipeline", {}).get("online_rule_engine", False) else "native_round"),
 
             "stop_reason": self.stop_reason,
 
@@ -1838,13 +1888,15 @@ def run_batched_tot(
 
     early_executor = None
     close_fraction = float(cfg.get("pipeline", {}).get("early_round_close_fraction", 0.0))
+    rule_cfg = cfg.get("pipeline", {})
+    online_rules = bool(rule_cfg.get("online_rule_engine", False))
     parent_pending_gate = bool(cfg.get("pipeline", {}).get("parent_pending_gate", False))
     if 0 < close_fraction < 1 and not parent_pending_gate:
         raise ValueError("Gate-off fractional close requires submission-time expansion reservations; use full wait")
     profile_readiness = bool(cfg.get("pipeline", {}).get("profile_child_readiness", False))
     if profile_readiness and metrics is None:
         raise ValueError("Readiness reconstruction requires batch metrics and a metrics URL")
-    if close_fraction:
+    if close_fraction or online_rules:
         if (batch_problems != 1 or async_backend is None
                 or not getattr(async_backend, "stream_children", False)
                 or prm_mode != "incremental"
@@ -1853,7 +1905,10 @@ def run_batched_tot(
             raise ValueError("Early close requires one problem, streaming, fixed branching, incremental immediate PRM")
         from tot_harness.early_round_close import EarlyRoundExecutor
         early_executor = EarlyRoundExecutor(async_backend, scorer, token_counter,
-            incremental_scorer, is_bad_child_completion, close_fraction, log_f)
+            incremental_scorer, is_bad_child_completion, close_fraction, log_f,
+            rule1=bool(rule_cfg.get("rule1", False)), rule2=bool(rule_cfg.get("rule2", False)),
+            delta=float(rule_cfg.get("rule2_delta", 0.5)),rule1_mode=rule_cfg.get('rule1_mode','controller'),
+            resource_cap=int(rule_cfg.get('resource_cap',0)),refill_mode=rule_cfg.get('refill_mode','round'))
 
 
     try:
@@ -1902,27 +1957,37 @@ def run_batched_tot(
                 # 2. Pop Parents
             
 
-                if early_executor and parent_pending_gate:
+                selection_limit = early_executor.selection_limit(state) if early_executor else None
+                update_adaptive = not (early_executor and early_executor.incremental)
+                if early_executor and (parent_pending_gate or early_executor.incremental):
                     # Keep one expansion request per parent in flight. Waiting
                     # parents retain their original frontier priority.
-                    held = [x for x in state.frontier if early_executor.parent_pending(state, x[3])]
-                    state.frontier = [x for x in state.frontier if not early_executor.parent_pending(state, x[3])]
+                    reserved = getattr(state, '_online_reserved_parent_ids', set())
+                    held = [x for x in state.frontier if x[3] in reserved or
+                            (parent_pending_gate and early_executor.parent_pending(state, x[3]))]
+                    held_ids = {x[3] for x in held}
+                    state.frontier = [x for x in state.frontier if x[3] not in held_ids]
                     heapq.heapify(state.frontier)
                     try:
-                        parents = state.get_parents_to_expand()
+                        parents = state.get_parents_to_expand(max_parents=selection_limit, update_adaptive=update_adaptive)
                     finally:
                         for item in held:
                             heapq.heappush(state.frontier, item)
                 else:
-                    parents = state.get_parents_to_expand()
+                    parents = state.get_parents_to_expand(max_parents=selection_limit, update_adaptive=update_adaptive)
 
                 if state.should_stop_before_expansion(parents):
+                    if early_executor:
+                        early_executor.cancel_state(state)
                     state.finalize()
                     active_states.remove(state)
                     finished_states.append(state)
                     continue
 
                 
+
+                if early_executor:
+                    early_executor.record_selection(state, parents)
 
                 # 3. Add to Batch
 
@@ -2059,8 +2124,9 @@ def run_batched_tot(
                     if early_executor:
                         submitted_meta = {(str(s.id), p.node_id): m
                             for (s,p),m in zip(request_map,req_meta)}
-                        deadline = min((s.t_first_step if s.t_first_step is not None else s.t_start)
-                                       + s.max_step_time_s for s in active_states)
+                        deadline = min(((s.t_first_step if s.t_first_step is not None else s.t_start)
+                                       + s.max_step_time_s) if s.max_step_time_s > 0 else math.inf
+                                       for s in active_states)
                         (request_map, gen_results, _pipe_gen_toks_cache,
                          _pipe_prm_score_cache, _pipe_prm_incr_cache,
                          _pipe_prm_chars_cache, _pipe_prm_time_cache,
@@ -2539,7 +2605,7 @@ def run_batched_tot(
                         if state.t_first_step is not None
                         else state.t_start
                     )
-                if (not profile_readiness and state.max_step_time_s > 0 and round_finish_t - clock0 > state.max_step_time_s):
+                if (not online_rules and not profile_readiness and state.max_step_time_s > 0 and round_finish_t - clock0 > state.max_step_time_s):
                     expired_states.add(state)
 
 
@@ -2766,9 +2832,11 @@ def run_batched_tot(
  
                     
 
+                    from tot_harness.search_identity import child_key
                     new_node = Node(
 
                         node_id=nid,
+                        rng_key=source_meta.get("rng_key") or child_key(parent_node, parent_node.times_expanded, j),
 
                         parent_id=parent_node.node_id,
 
@@ -2963,6 +3031,7 @@ def run_batched_tot(
                         "parent_id": parent_node.node_id,
 
                         "node_id": nid,
+                        "rng_key": new_node.rng_key,
 
                         "staleness": staleness,
 
@@ -3157,8 +3226,10 @@ def run_batched_tot(
 
 
             for s in committed_states:
-
-                s.iter += 1
+                if early_executor and early_executor.incremental:
+                    s.iter = early_executor.completed_selections.get(str(s.id), s.iter)
+                else:
+                    s.iter += 1
 
             for state in expired_states:
                 if early_executor:

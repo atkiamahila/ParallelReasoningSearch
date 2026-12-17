@@ -8,8 +8,9 @@ Key differences from backend_vllm.VLLMBackend:
      the GPU, but each response returns the moment its sequences finish --
      no round barrier at the HTTP layer.
   2. Per-request seeds (fixes the hardcoded seed=42 bug). Seed is derived
-     deterministically from (base_seed, request tag) so runs are reproducible
-     but siblings across parents are not duplicated.
+     deterministically from (base_seed, request tag). Scheduling-independent
+     tags identify logical expansions; exact GPU reproducibility additionally
+     depends on the serving configuration.
   3. Every result carries send/arrival monotonic timestamps for anytime-curve
      replay and pipeline diagnostics.
 
@@ -66,7 +67,7 @@ class AsyncChildResult:
     error: Optional[str] = None
 
 def derive_seed(base_seed: int, tag: str) -> int:
-    """Deterministic per-request seed from a stable tag (e.g. problem_id:parent_id:round)."""
+    """Derive a request seed; callers must supply a scheduling-independent tag."""
     return (int(base_seed) + zlib.crc32(tag.encode("utf-8"))) % (2**31 - 1)
 
 
@@ -95,6 +96,9 @@ class AsyncVLLMBackend:
         if _HTTP_LIB == "aiohttp":
             if self._session is None or self._session.closed:
                 self._session = aiohttp.ClientSession(
+                    # Each parent request gets a fresh connection; avoid reusing
+                    # a socket closed by the server's idle keep-alive timeout.
+                    connector=aiohttp.TCPConnector(force_close=True),
                     timeout=aiohttp.ClientTimeout(total=self.timeout_s),
                     headers={
                         "Authorization": f"Bearer {self.api_key}",

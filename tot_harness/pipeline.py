@@ -149,6 +149,7 @@ async def run_round(
     prm_dispatch_mode: str = None,
     child_ready_callback=None,
     profile_child_readiness=False,
+    child_generated_callback=None,
 ):
     """
     Execute one generation + PRM round.
@@ -272,12 +273,8 @@ async def run_round(
     async def produce(req_idx: int):
         state, parent = request_map[req_idx]
 
-        tag = (
-            f"{state.id}:"
-            f"{parent.node_id}:"
-            f"r{round_id}:"
-            f"e{parent.times_expanded}"
-        )
+        from tot_harness.search_identity import request_tag
+        tag = request_tag(state.id, parent)
 
         if use_stream:
             try:
@@ -539,8 +536,16 @@ async def run_round(
         )
 
         gen_toks_cache[(req_idx, child_idx)] = gt
+        if child_generated_callback is not None:
+            child_generated_callback(dict(key=(req_idx, child_idx), text=child_text,
+                generated_tokens=gt, arrival_monotonic=arrival_at))
         if child_ready_callback is not None:
+            from tot_harness.search_identity import child_key, expansion_ordinal, request_tag
             child_metadata[(req_idx, child_idx)] = {
+                "rng_key": child_key(parent, expansion_ordinal(parent), child_idx),
+                "expansion_ordinal": expansion_ordinal(parent),
+                "seed_tag": request_tag(state.id, parent),
+                "request_seed": stream_seed[req_idx],
                 "arrival_monotonic": arrival_at,
                 "send_monotonic": stream_send[req_idx],
                 "source_round_start_monotonic": round_t0,
@@ -708,7 +713,8 @@ async def run_round(
             import aiohttp
             prm_session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=incremental_scorer.timeout_s),
-                connector=aiohttp.TCPConnector(limit=0, limit_per_host=0),
+                # Avoid reusing a keep-alive socket closed by the PRM server.
+                connector=aiohttp.TCPConnector(limit=0, limit_per_host=0, force_close=True),
             )
         consumer_task = asyncio.create_task(consume())
         tasks = producer_tasks + [consumer_task]
@@ -722,11 +728,15 @@ async def run_round(
         for task in cleanup_tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*cleanup_tasks, return_exceptions=True)
-        sampler_stop.set()
-        await sampler_task
-        if prm_session is not None:
-            await prm_session.close()
+        try:
+            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+        finally:
+            sampler_stop.set()
+            try:
+                await sampler_task
+            finally:
+                if prm_session is not None:
+                    await prm_session.close()
 
     # Overlapping HTTP latencies are NOT elapsed stage time. Use the union
     # of active call intervals, and report summed request time separately.

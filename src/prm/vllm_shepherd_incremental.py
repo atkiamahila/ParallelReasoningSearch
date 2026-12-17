@@ -179,7 +179,7 @@ class VLLMShepherdIncremental:
         return self._parse_step_response(r.json())
 
     async def score_step_async(self, cumulative_ids: List[int], session) -> float:
-        """Use the round's shared aiohttp connection pool; no group barrier.
+        """Use the caller's aiohttp session; no group barrier.
 
         The caller bounds concurrency and owns the session lifetime. HTTP,
         timeout, and malformed-score errors propagate; no fabricated scores.
